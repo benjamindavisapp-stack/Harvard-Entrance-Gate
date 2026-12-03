@@ -1,207 +1,137 @@
 # Gate controller flowchart
 
-Logic for the entrance gate: one ESP32 at the gate runs the motor, two ESP32 room modules can open it, and a Raspberry Pi hub keeps the schedule and the log. Diagrams use Mermaid, which GitHub draws automatically.
-
-## System: One ESP32 at the gate makes every decision
-
-The gate controller ESP32 reads the switches and sensors, keeps the clock and schedule, and drives the motor. The room modules and the Raspberry Pi only send requests and show what the gate reports.
-
-Everything talks over ESP-NOW, the same radio link you range-tested. The Pi reaches it through a second ESP32 plugged in by USB.
-
-The schedule and clock live on the gate, so the gate keeps working if the Pi or the building Wi-Fi is down.
+The whole entrance gate system in one chart. One ESP32 at the gate makes every decision and drives the motor. Two ESP32 room modules can ask it to open, and a Raspberry Pi hub keeps the schedule and the event log. Dotted arrows are radio messages (ESP-NOW). GitHub draws the chart automatically; use its zoom controls to read it.
 
 ```mermaid
 flowchart LR
-  subgraph BLD["Building"]
-    R1["Room module 1 (ESP32)<br/>OPEN + SILENCE buttons<br/>status LEDs, buzzer"]
-    R2["Room module 2 (ESP32)<br/>same as room 1"]
-    HUB["Raspberry Pi hub<br/>web page: schedule, status, log<br/>internet time"]
-    BR["Bridge ESP32<br/>plugged into the Pi by USB"]
-    HUB --- BR
+  subgraph ROOM["ROOM MODULES 1 and 2 (an ESP32 in each room)"]
+    direction TB
+    R0(["Power on: start radio,<br/>blink 'no link' until gate heard"]) --> RL["Room loop"]
+    RL --> R1{"OPEN button<br/>pressed?"}
+    R1 -->|"yes"| R2["Send OPEN request<br/>to gate (radio)"]
+    R2 --> R3{"Gate replied<br/>within 0.3 s?"}
+    R3 -->|"yes"| R4["Short beep"]
+    R3 -->|"no after 5 tries"| R5["Error beep,<br/>blink 'no link'"]
+    R1 -->|"no"| R6
+    R4 --> R6
+    R5 --> R6
+    R6{"Message from<br/>gate (radio)?"} -->|"status"| R7["LEDs: green closed,<br/>amber moving, blue open,<br/>red fault"]
+    R6 -->|"exit alarm"| R8["Red LED flashing +<br/>buzzer 10 s, LED keeps<br/>flashing until SILENCE"]
+    R6 -->|"low battery"| R9["Amber LED<br/>double-blinks"]
+    R6 -->|"none"| R10
+    R7 --> R10
+    R8 --> R10
+    R9 --> R10
+    R10{"SILENCE<br/>pressed?"} -->|"yes"| R11["Stop alarm, tell hub<br/>which room acknowledged"]
+    R10 -->|"no"| R12
+    R11 --> R12
+    R12{"No status from<br/>gate for 10 s?"} -->|"yes"| R13["Blink 'no link'"]
+    R12 -->|"no"| RL
+    R13 --> RL
   end
-  subgraph GATE["At the gate"]
-    GC["Gate controller (ESP32)<br/>makes every gate decision"]
-    M["Motor driver + gate motor"]
-    LS["Limit switches<br/>OPEN and CLOSED"]
-    VS["Vehicle sensors<br/>A street side, B inside"]
-    KS["Key switch<br/>AUTO, OPEN, HOLD, MANUAL"]
-    CLK["DS3231 clock module"]
-    BEA["Flashing beacon"]
-    PWR["Solar panel, charger,<br/>battery, INA219"]
+
+  subgraph GATE["GATE CONTROLLER (ESP32 at the gate: makes every decision)"]
+    direction TB
+    G0(["Power on"]) --> G1["Load schedule from flash,<br/>read clock, switches, sensors"]
+    G1 --> G2{"Limit switch pressed?<br/>(position known)"}
+    G2 -->|"no"| G3["Close slowly to find the<br/>CLOSED limit (stops for cars)"]
+    G2 -->|"yes"| GL
+    G3 --> GL
+    GL["MAIN LOOP, every 20 ms"] --> G4["Read limit switches, sensors A and B,<br/>key switch, clock, battery,<br/>radio messages from rooms and hub"]
+    G4 --> D1{"Car passing<br/>the sensors?"}
+    D1 -->|"no"| K
+    D1 -->|"yes"| D2{"Order the sensors<br/>were blocked?<br/>A street side, B inside"}
+    D2 -->|"A then B,<br/>now both clear"| D3["ENTRY: log it,<br/>start 5 s close countdown"]
+    D2 -->|"B then A,<br/>now both clear"| D4{"Exit allowed?<br/>key OPEN turn used,<br/>or HOLD OPEN, or MANUAL"}
+    D2 -->|"still passing,<br/>or turned back"| K
+    D4 -->|"yes"| D5["Log allowed exit,<br/>use up one-exit permission"]
+    D4 -->|"no"| D6["EXIT ALARM<br/>beacon fast-flashes 30 s,<br/>alert rooms and hub"]
+    D3 --> K
+    D5 --> K
+    D6 --> K
+    K{"Key switch<br/>position?"} -->|"MANUAL"| K1["Ignore schedule and room buttons.<br/>Each key turn: open, stop, close, stop"]
+    K -->|"HOLD OPEN"| K2["Want OPEN,<br/>exit alarm off"]
+    K -->|"AUTO"| S1{"Inside a scheduled<br/>open hour?"}
+    S1 -->|"yes"| S2["Want OPEN<br/>until the hour ends"]
+    S1 -->|"no"| S3{"Open request?<br/>room button, or<br/>key turned to OPEN"}
+    S3 -->|"yes"| S4["Want OPEN, restart countdown.<br/>Key turn allows one exit"]
+    S3 -->|"no"| S5{"Ready to close?<br/>car passed 5 s ago,<br/>2 min with no car,<br/>or open hour ended"}
+    S5 -->|"yes"| S6["Want CLOSED"]
+    S5 -->|"no"| S7["Keep current<br/>position"]
+    K1 --> MOT
+    K2 --> MOT
+    S2 --> MOT
+    S4 --> MOT
+    S6 --> MOT
+    S7 --> MOT
+    MOT{"MOTOR<br/>What is wanted?"} -->|"OPEN,<br/>not open yet"| M1["Run motor OPEN,<br/>beacon slow flash"]
+    MOT -->|"CLOSED,<br/>not closed yet"| M2{"Path clear?<br/>sensors A and B<br/>both clear"}
+    MOT -->|"already there"| P1
+    M2 -->|"no"| M3["Do not close: if moving,<br/>stop, wait 0.5 s, reopen"]
+    M2 -->|"yes"| M4["Run motor CLOSE,<br/>beacon slow flash"]
+    M1 --> M5{"Limit switch<br/>reached?"}
+    M3 --> M5
+    M4 --> M5
+    M5 -->|"yes"| M6["Stop motor:<br/>gate OPEN or CLOSED"]
+    M5 -->|"no, under 30 s"| P1
+    M5 -->|"no, over 30 s"| M7["FAULT: stop motor,<br/>alert rooms and hub.<br/>Key to MANUAL to recover"]
+    M6 --> P1
+    M7 --> P1
+    P1{"Battery<br/>low?"} -->|"yes"| P2["Warn rooms and hub<br/>(every 30 min at most),<br/>keep working"]
+    P1 -->|"no"| P3
+    P2 --> P3["Every 2 s: send status<br/>position, mode, battery, time"]
+    P3 --> GL
   end
-  R1 <-->|"ESP-NOW radio"| GC
-  R2 <-->|"ESP-NOW radio"| GC
-  BR <-->|"ESP-NOW radio"| GC
-  GC --> M
-  LS --> GC
-  VS --> GC
-  KS --> GC
-  CLK --> GC
-  GC --> BEA
-  PWR --> GC
+
+  subgraph HUB["RASPBERRY PI HUB (in the building, bridge ESP32 on USB)"]
+    direction TB
+    H0(["Pi boots: start web page,<br/>event log, USB link to bridge"]) --> HL["Hub loop"]
+    HL --> H1{"Message from<br/>gate (radio)?"}
+    H1 -->|"status"| H2["Update live page"]
+    H1 -->|"event"| H3["Save to event log<br/>with time"]
+    H1 -->|"none"| H4
+    H2 --> H4
+    H3 --> H4
+    H4{"Schedule changed<br/>on web page?"} -->|"yes"| H5["Check times,<br/>send schedule to gate"]
+    H5 --> H6{"Gate saved it?"}
+    H6 -->|"yes"| H7["Show 'saved on gate'"]
+    H6 -->|"no"| H8["Show 'not delivered',<br/>retry"]
+    H4 -->|"no"| H9
+    H7 --> H9
+    H8 --> H9
+    H9{"Once a day:<br/>internet time?"} -->|"yes"| H10["Send correct time<br/>to gate clock"]
+    H9 -->|"no"| H11
+    H10 --> H11
+    H11{"Gate silent<br/>for 30 s?"} -->|"yes"| H12["Show 'gate offline'"]
+    H11 -->|"no"| HL
+    H12 --> HL
+  end
+
+  ROOM -. "OPEN request<br/>(radio)" .-> GATE
+  GATE -. "status, exit alarm,<br/>low battery, fault<br/>(radio)" .-> ROOM
+  GATE -. "status and events<br/>(radio)" .-> HUB
+  HUB -. "schedule, clock time<br/>(radio)" .-> GATE
+  ROOM -. "silenced<br/>(radio)" .-> HUB
+
+  classDef room fill:#dbeafe,stroke:#1d4ed8,color:#0b1b3a
+  classDef gate fill:#eef1f3,stroke:#4a535c,color:#0d0f11
+  classDef hub fill:#dcfce7,stroke:#15803d,color:#052e16
+  classDef alarm fill:#e8251a,stroke:#9b1109,color:#ffffff
+  classDef motor fill:#fff4c2,stroke:#a16207,color:#2b1d00
+  classDef start fill:#0d0f11,stroke:#0d0f11,color:#ffffff
+  class RL,R1,R2,R3,R4,R5,R6,R7,R9,R10,R11,R12,R13 room
+  class G1,G2,G3,G4,D1,D2,D3,D4,D5,K,K1,K2,S1,S2,S3,S4,S5,S6,S7,P1,P2,P3 gate
+  class HL,H1,H2,H3,H4,H5,H6,H7,H8,H9,H10,H11,H12 hub
+  class D6,R8,M7 alarm
+  class MOT,M1,M2,M3,M4,M5,M6 motor
+  class R0,G0,H0,GL start
+  linkStyle default stroke:#5b6670
+  style ROOM fill:#f3f7ff,stroke:#1d4ed8,stroke-width:2px,color:#1d4ed8
+  style GATE fill:#fafafa,stroke:#0d0f11,stroke-width:2px,color:#0d0f11
+  style HUB fill:#f3fbf5,stroke:#15803d,stroke-width:2px,color:#15803d
 ```
 
-## Main loop: The gate checks everything 50 times a second
-
-Each pass reads every input, runs the safety checks first, then decides whether the gate should be open.
-
-The key switch outranks everything else. In AUTO, the open hours outrank the buttons, and the buttons outrank auto-close.
-
-A low battery only sends a warning. The gate keeps running normally.
-
-```mermaid
-flowchart TD
-  S(["Power on"]) --> B1["Load schedule and settings from flash"]
-  B1 --> B2["Read clock, limit switches, sensors"]
-  B2 --> B3{"Is a limit switch pressed?<br/>(gate position known)"}
-  B3 -->|"yes"| L0
-  B3 -->|"no"| B4["Close slowly until the CLOSED limit<br/>(stops for cars like any close)"]
-  B4 --> L0
-  L0["Main loop, every 20 ms"] --> L1["Read inputs: limit switches, sensors A and B,<br/>key switch, clock, battery, radio messages"]
-  L1 --> L2["Safety checks and motor control<br/>(see Gate motion)"]
-  L2 --> L3["Track cars<br/>(see Entry or exit)"]
-  L3 --> K{"Key switch position?"}
-  K -->|"MANUAL"| MAN["Ignore schedule and room buttons<br/>each key turn: open, stop, close, stop<br/>exit alarm off"]
-  K -->|"HOLD OPEN"| HOLD["Open and stay open<br/>exit alarm off"]
-  K -->|"AUTO"| A1{"Inside a scheduled<br/>open hour?"}
-  A1 -->|"yes"| A2["Open and stay open<br/>until the hour ends"]
-  A1 -->|"no"| A3{"Open request?<br/>room button, or key turned to OPEN"}
-  A3 -->|"yes"| A4["Open (or restart the close countdown)<br/>key turn also allows one exit with no alarm"]
-  A3 -->|"no"| A5{"Gate open, path clear and<br/>ready to close?"}
-  A5 -->|"yes: car passed 5 s ago,<br/>2 min with no car,<br/>or open hour just ended"| A6["Close"]
-  A5 -->|"no"| P
-  MAN --> P
-  HOLD --> P
-  A2 --> P
-  A4 --> P
-  A6 --> P
-  P{"Battery below<br/>low level?"} -->|"yes"| PW["Warn rooms and hub<br/>(at most every 30 min), keep working"]
-  P -->|"no"| HB
-  PW --> HB["Every 2 s: send status to rooms and hub<br/>position, mode, battery, time"]
-  HB --> L0
-```
-
-## Gate motion: The motor only stops at a limit switch, and closing always gives way to a car
-
-The motor runs until its limit switch is pressed. If no limit switch arrives within 30 s, something is jammed or broken, so the motor stops and the gate reports a fault.
-
-While closing, a car at either sensor (or any new open request) stops the motor, waits 0.5 s and opens the gate again.
-
-The beacon flashes slowly whenever the gate is moving, and fast for an exit alarm.
-
-```mermaid
-stateDiagram-v2
-  [*] --> CLOSED
-  CLOSED --> OPENING : open command
-  OPENING --> OPEN : OPEN limit switch pressed
-  OPEN --> CLOSING : close command and path clear
-  CLOSING --> CLOSED : CLOSED limit switch pressed
-  CLOSING --> OPENING : car at sensor A or B, or new open request
-  OPENING --> STOPPED : key turn in MANUAL
-  CLOSING --> STOPPED : key turn in MANUAL
-  STOPPED --> CLOSING : key turn, was opening, path clear
-  STOPPED --> OPENING : key turn, was closing
-  OPENING --> FAULT : no limit switch after 30 s
-  CLOSING --> FAULT : no limit switch after 30 s
-  FAULT --> STOPPED : key to MANUAL, gate checked
-```
-
-## Entry or exit: Two sensors tell an entry from an exit
-
-Sensor A is on the street side, sensor B inside. A car that blocks A, then B is coming in. B, then A means it is going out.
-
-This is an entrance, so any exit raises the alarm, unless the key switch allowed it (one exit after a key turn to OPEN, or any exit in HOLD OPEN or MANUAL).
-
-While either sensor is blocked, the gate counts as having a car in its path, so it will not start closing.
-
-```mermaid
-flowchart TD
-  I["IDLE: both sensors clear"] --> Q{"Which sensor is<br/>blocked first?"}
-  Q -->|"A (street side)"| E1["Car coming IN"]
-  Q -->|"B (inside)"| X1["Car going OUT"]
-  E1 --> E2{"Reaches B?"}
-  E2 -->|"yes, then both clear"| E3["ENTRY: log it,<br/>start 5 s close countdown"]
-  E2 -->|"no, A clears"| E4["Turned back: log only"]
-  X1 --> X2{"Reaches A?"}
-  X2 -->|"yes, then both clear"| X3["EXIT detected"]
-  X2 -->|"no, B clears"| E4
-  X3 --> X4{"Exit allowed?<br/>key OPEN turn just used,<br/>or HOLD OPEN, or MANUAL"}
-  X4 -->|"yes"| X5["Log allowed exit,<br/>use up the one-exit permission"]
-  X4 -->|"no"| X6["EXIT ALARM<br/>beacon fast-flashes 30 s<br/>alert both rooms and hub<br/>log the time"]
-  E3 --> I
-  E4 --> I
-  X5 --> I
-  X6 --> I
-```
-
-## Room modules: Room modules ask, beep and show status
-
-Each room has an OPEN button, a SILENCE button, status LEDs and a buzzer.
-
-Every request waits for the gate to confirm it, so you know a press got through. If the gate goes quiet for 10 s, the module shows that the link is lost.
-
-An exit alarm sounds for 10 s. The red LED keeps flashing until someone presses SILENCE, and the hub logs which room did.
-
-```mermaid
-flowchart TD
-  S(["Power on"]) --> S1["Start ESP-NOW,<br/>LEDs blink 'no link' until gate heard"]
-  S1 --> L["Loop"]
-  L --> Q1{"OPEN button pressed?"}
-  Q1 -->|"yes"| O1["Send OPEN request to gate"]
-  O1 --> O2{"Gate replied<br/>within 0.3 s?"}
-  O2 -->|"yes"| O3["Short beep"]
-  O2 -->|"no after 5 tries"| O4["Error beep,<br/>blink 'no link'"]
-  Q1 -->|"no"| Q2
-  O3 --> Q2
-  O4 --> Q2
-  Q2{"Message from gate?"} -->|"status"| T1["Update LEDs: green closed,<br/>amber moving, blue open, red fault"]
-  Q2 -->|"exit alarm"| T2["Red LED flashing + buzzer 10 s,<br/>LED flashes until SILENCE"]
-  Q2 -->|"low battery"| T3["Amber LED double-blinks<br/>until battery recovers"]
-  Q2 -->|"none"| Q3
-  T1 --> Q3
-  T2 --> Q3
-  T3 --> Q3
-  Q3{"SILENCE pressed?"} -->|"yes"| SL["Stop alarm, tell hub<br/>which room acknowledged"]
-  Q3 -->|"no"| Q4
-  SL --> Q4
-  Q4{"No status from gate<br/>for 10 s?"} -->|"yes"| NL["Blink 'no link'"]
-  Q4 -->|"no"| L
-  NL --> L
-```
-
-## Raspberry Pi hub: The Pi keeps the schedule and the log, not the safety
-
-The Pi serves a web page for changing the open hours, seeing the gate live, and reading the event log.
-
-It sends schedule changes to the gate and only shows them as saved once the gate confirms. Once a day it corrects the gate clock from internet time.
-
-Nothing the Pi does can make the gate unsafe. The gate still applies its own rules to everything.
-
-```mermaid
-flowchart TD
-  S(["Pi boots"]) --> S1["Start web page and event log,<br/>open USB link to bridge ESP32"]
-  S1 --> L["Loop"]
-  L --> Q1{"Message from gate?"}
-  Q1 -->|"status"| A1["Update live page"]
-  Q1 -->|"event: opened, closed, entry,<br/>exit alarm, fault, low battery"| A2["Save to event log with time"]
-  Q1 -->|"none"| Q2
-  A1 --> Q2
-  A2 --> Q2
-  Q2{"Schedule changed<br/>on web page?"} -->|"yes"| B1["Check the times are valid"]
-  B1 --> B2["Send schedule to gate"]
-  B2 --> B3{"Gate saved it?"}
-  B3 -->|"yes"| B4["Page shows 'saved on gate'"]
-  B3 -->|"no"| B5["Page shows 'not delivered', retry"]
-  Q2 -->|"no"| Q3
-  B4 --> Q3
-  B5 --> Q3
-  Q3{"Once a day: internet<br/>time available?"} -->|"yes"| C1["Send correct time to gate clock"]
-  Q3 -->|"no"| Q4
-  C1 --> Q4
-  Q4{"Gate silent for 30 s?"} -->|"yes"| D1["Page shows 'gate offline'"]
-  Q4 -->|"no"| L
-  D1 --> L
-```
+**Colours:** blue = room modules, grey = gate controller, green = Raspberry Pi hub, yellow = motor control, red = alarm or fault.
 
 ## Radio messages
 
